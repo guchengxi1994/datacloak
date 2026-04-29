@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Datacloak outputs
+.datacloak-output/
+.datacloak-output*/
+.tmp-datacloak.yaml
