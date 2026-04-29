@@ -13,3 +13,6 @@ wheels/
 .datacloak-output/
 .datacloak-output*/
 .tmp-datacloak.yaml
+.tmp-*
+.uv-cache/
+datacloak.yaml

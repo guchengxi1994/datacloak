@@ -82,6 +82,7 @@ class ReportSummary:
     clean_files: int = 0
     skipped_files: int = 0
     total_findings: int = 0
+    unit_label: str = "files"
     risk_distribution: dict[str, int] = field(
         default_factory=lambda: {
             "low": 0,
@@ -99,6 +100,8 @@ class ScanReport:
     targets: list[str]
     config_path: str | None
     summary: ReportSummary
+    scan_kind: str = "path"
+    metadata: dict[str, Any] = field(default_factory=dict)
     files: list[FileReport] = field(default_factory=list)
     skipped: list[SkippedItem] = field(default_factory=list)
     artifacts: list[ReportArtifact] = field(default_factory=list)

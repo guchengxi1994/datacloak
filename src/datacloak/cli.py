@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import ConfigError, load_config, write_default_config
+from .db import scan_database
 from .reporters import render_summary, write_reports
 from .scanner import scan_paths
 
@@ -15,9 +16,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="command")
 
-    init_parser = subparsers.add_parser("init-config", help="write the default config file")
+    init_parser = subparsers.add_parser("init-config", help="write a config template file")
     init_parser.add_argument("--output", default="datacloak.yaml")
     init_parser.add_argument("--force", action="store_true")
+    init_parser.add_argument(
+        "--full",
+        action="store_true",
+        help="write the full reference template instead of the simplified default template",
+    )
     init_parser.set_defaults(handler=_handle_init_config)
 
     scan_parser = subparsers.add_parser("scan", help="run scans")
@@ -39,6 +45,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="override report formats from config",
     )
     path_parser.set_defaults(handler=_handle_scan_path)
+
+    db_parser = scan_subparsers.add_parser("db", help="scan database schema metadata")
+    db_parser.add_argument("--source", required=True, help="database source name from config")
+    db_parser.add_argument("--config", help="user config file that overrides the built-in default")
+    db_parser.add_argument("--dsn", help="override the configured DSN for this run")
+    db_parser.add_argument(
+        "--scan-mode",
+        choices=("schema_only", "sample_data"),
+        help="override database scan mode for this run",
+    )
+    db_parser.add_argument("--output-dir", help="override report.output_dir from config")
+    db_parser.add_argument(
+        "--formats",
+        nargs="+",
+        choices=("json", "markdown"),
+        help="override report formats from config",
+    )
+    db_parser.set_defaults(handler=_handle_scan_db)
 
     return parser
 
@@ -62,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _handle_init_config(args: argparse.Namespace) -> int:
-    destination = write_default_config(args.output, force=args.force)
-    print(f"Default config written to: {destination}")
+    destination = write_default_config(args.output, force=args.force, full=bool(args.full))
+    template_kind = "Full" if args.full else "Simplified"
+    print(f"{template_kind} config written to: {destination}")
     return 0
 
 
@@ -79,6 +104,26 @@ def _handle_scan_path(args: argparse.Namespace) -> int:
         cli_inputs=args.inputs,
         config=config,
         config_path=resolved_config_path,
+    )
+    output_dir = write_reports(report, config)
+    print(render_summary(report, output_dir))
+    return 0
+
+
+def _handle_scan_db(args: argparse.Namespace) -> int:
+    config, resolved_config_path = load_config(args.config)
+
+    if args.output_dir:
+        config["report"]["output_dir"] = str(Path(args.output_dir).expanduser().resolve())
+    if args.formats:
+        config["report"]["formats"] = list(args.formats)
+
+    report = scan_database(
+        config=config,
+        config_path=resolved_config_path,
+        source_name=args.source,
+        dsn_override=args.dsn,
+        scan_mode_override=args.scan_mode,
     )
     output_dir = write_reports(report, config)
     print(render_summary(report, output_dir))

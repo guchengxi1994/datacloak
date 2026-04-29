@@ -22,7 +22,7 @@ def scan_paths(
     resolved_targets = _resolve_targets(raw_inputs, base_dir)
 
     discovered_files, skipped_items = discover_files(resolved_targets, config)
-    summary = ReportSummary(candidate_files=len(discovered_files))
+    summary = ReportSummary(candidate_files=len(discovered_files), unit_label="files")
     file_reports = []
 
     for discovered_file in discovered_files:
@@ -60,6 +60,10 @@ def scan_paths(
         targets=[str(path) for path in resolved_targets],
         config_path=str(config_path) if config_path is not None else None,
         summary=summary,
+        scan_kind="path",
+        metadata={
+            "path_scan_root_count": len(resolved_targets),
+        },
         files=file_reports,
         skipped=skipped_items,
     )
