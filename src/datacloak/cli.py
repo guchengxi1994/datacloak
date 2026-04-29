@@ -47,7 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     path_parser.set_defaults(handler=_handle_scan_path)
 
     db_parser = scan_subparsers.add_parser("db", help="scan database schema metadata")
-    db_parser.add_argument("--source", required=True, help="database source name from config")
+    db_parser.add_argument("--source", required=True, help="database target name from config")
     db_parser.add_argument("--config", help="user config file that overrides the built-in default")
     db_parser.add_argument("--dsn", help="override the configured DSN for this run")
     db_parser.add_argument(

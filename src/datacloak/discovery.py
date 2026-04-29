@@ -19,7 +19,7 @@ class DiscoveredFile:
 
 def discover_files(
     targets: list[Path],
-    config: dict[str, Any],
+    target_config: dict[str, Any],
 ) -> tuple[list[DiscoveredFile], list[SkippedItem]]:
     discovered: list[DiscoveredFile] = []
     skipped: list[SkippedItem] = []
@@ -32,15 +32,15 @@ def discover_files(
             continue
 
         if resolved.is_file():
-            if _should_include_file(resolved, config, force_include=True):
-                size_ok, reason = _check_file_size(resolved, config)
+            if _should_include_file(resolved, target_config, force_include=True):
+                size_ok, reason = _check_file_size(resolved, target_config)
                 if size_ok:
                     discovered.append(_build_discovered_file(resolved, workspace))
                 else:
                     skipped.append(SkippedItem(path=str(resolved), reason=reason))
             continue
 
-        follow_symlinks = bool(config["scan"]["follow_symlinks"])
+        follow_symlinks = bool(target_config["follow_symlinks"])
         for current_root, dirnames, filenames in os.walk(resolved, followlinks=follow_symlinks):
             current_path = Path(current_root)
             relative_root = _safe_relative(current_path, resolved)
@@ -48,18 +48,18 @@ def discover_files(
             dirnames[:] = [
                 directory
                 for directory in dirnames
-                if not _is_excluded(relative_root / directory, config)
+                if not _is_excluded(relative_root / directory, target_config)
             ]
 
             for filename in filenames:
                 file_path = current_path / filename
                 relative_path = _safe_relative(file_path, resolved)
-                if _is_excluded(relative_path, config):
+                if _is_excluded(relative_path, target_config):
                     continue
-                if not _should_include_file(file_path, config):
+                if not _should_include_file(file_path, target_config):
                     continue
 
-                size_ok, reason = _check_file_size(file_path, config)
+                size_ok, reason = _check_file_size(file_path, target_config)
                 if not size_ok:
                     skipped.append(
                         SkippedItem(path=str(file_path.resolve()), reason=reason)
@@ -105,20 +105,24 @@ def _detect_file_type(path: Path) -> str:
     return "other"
 
 
-def _check_file_size(path: Path, config: dict[str, Any]) -> tuple[bool, str]:
-    max_size_bytes = int(config["scan"]["max_file_size_mb"]) * 1024 * 1024
+def _check_file_size(path: Path, target_config: dict[str, Any]) -> tuple[bool, str]:
+    max_size_bytes = int(target_config["max_file_size_mb"]) * 1024 * 1024
     size_bytes = path.stat().st_size
     if size_bytes > max_size_bytes:
         return False, f"file exceeds size limit ({size_bytes} bytes)"
     return True, ""
 
 
-def _should_include_file(path: Path, config: dict[str, Any], force_include: bool = False) -> bool:
+def _should_include_file(
+    path: Path,
+    target_config: dict[str, Any],
+    force_include: bool = False,
+) -> bool:
     if force_include:
         return True
 
-    extensions = config["scan"]["include_extensions"]
-    patterns = config["scan"]["include_file_patterns"]
+    extensions = target_config["include_extensions"]
+    patterns = target_config["include_file_patterns"]
     lower_name = path.name.lower()
     suffix = path.suffix.lower()
 
@@ -131,11 +135,11 @@ def _should_include_file(path: Path, config: dict[str, Any], force_include: bool
     return False
 
 
-def _is_excluded(relative_path: Path, config: dict[str, Any]) -> bool:
+def _is_excluded(relative_path: Path, target_config: dict[str, Any]) -> bool:
     normalized = relative_path.as_posix().lower()
     parts = [part.lower() for part in relative_path.parts]
 
-    for pattern in config["scan"]["exclude_paths"]:
+    for pattern in target_config["exclude_paths"]:
         candidate = pattern.replace("\\", "/").strip().lower().strip("/")
         if not candidate:
             continue

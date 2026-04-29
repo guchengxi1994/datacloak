@@ -10,7 +10,7 @@ from sqlalchemy.engine.url import make_url
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import __version__
-from .config import ConfigError, resolve_database_source
+from .config import ConfigError, resolve_database_target
 from .detectors import build_resource_report
 from .models import ContentChunk, ReportSummary, ScanReport, SkippedItem
 
@@ -53,54 +53,58 @@ def scan_database(
     dsn_override: str | None = None,
     scan_mode_override: str | None = None,
 ) -> ScanReport:
-    source = resolve_database_source(config, source_name=source_name, dsn_override=dsn_override)
-    if not source["enabled"]:
-        raise ConfigError(f"Database source '{source_name}' is disabled in the config.")
+    target = resolve_database_target(config, target_name=source_name, dsn_override=dsn_override)
+    if not target["enabled"]:
+        raise ConfigError(f"Database target '{source_name}' is disabled in the config.")
 
-    scan_mode = scan_mode_override or source["scan_mode"]
+    scan_mode = scan_mode_override or target["scan_mode"]
     scan_mode = str(scan_mode).strip().lower()
     if scan_mode != "schema_only":
         raise ConfigError(
             "Only database scan_mode='schema_only' is implemented in the current build."
         )
 
-    if source["sample_rows"] and not source["allow_sample_data"]:
+    if target["sample_rows"] and not target["allow_sample_data"]:
         raise ConfigError(
-            f"Database source '{source_name}' sets sample_rows > 0 while allow_sample_data is false."
+            f"Database target '{source_name}' sets sample_rows > 0 while allow_sample_data is false."
         )
 
-    url = make_url(source["dsn"])
+    url = make_url(target["dsn"])
     dialect_name = url.get_backend_name()
-    _validate_sqlite_safety(url, source)
+    _validate_sqlite_safety(url, target)
 
-    engine = _create_engine(source["dsn"], dialect_name, source["connect_timeout_seconds"])
+    engine = _create_engine(
+        target["dsn"],
+        dialect_name,
+        target["safety"]["connect_timeout_seconds"],
+    )
     _install_write_guard(engine)
 
     skipped: list[SkippedItem] = []
     file_reports = []
     summary = ReportSummary(unit_label="tables")
     metadata: dict[str, Any] = {
-        "db_source": source["name"],
+        "db_target": target["name"],
         "db_dialect": dialect_name,
         "db_scan_mode": scan_mode,
-        "read_only_required": source["read_only_required"],
-        "fail_if_not_read_only": source["fail_if_not_read_only"],
+        "read_only_required": target["safety"]["read_only_required"],
+        "fail_if_not_read_only": target["safety"]["fail_if_not_read_only"],
     }
 
     try:
         with engine.connect() as connection:
-            read_only_state = _enforce_and_verify_read_only(connection, dialect_name, source)
+            read_only_state = _enforce_and_verify_read_only(connection, dialect_name, target)
             metadata["read_only_enforced"] = read_only_state["enforced"]
             metadata["read_only_verified"] = read_only_state["verified"]
             if read_only_state["note"]:
                 metadata["read_only_note"] = read_only_state["note"]
 
             inspector = inspect(connection)
-            schema_names = _filtered_schemas(inspector.get_schema_names(), dialect_name, source)
+            schema_names = _filtered_schemas(inspector.get_schema_names(), dialect_name, target)
             metadata["schemas_scanned"] = ", ".join(schema_names) if schema_names else "(default)"
 
             for schema_name in schema_names or [None]:
-                tables = _filtered_tables(inspector, schema_name, source)
+                tables = _filtered_tables(inspector, schema_name, target)
                 summary.candidate_files += len(tables)
 
                 for table_name in tables:
@@ -109,13 +113,13 @@ def scan_database(
                             inspector=inspector,
                             schema_name=schema_name,
                             table_name=table_name,
-                            source=source,
+                            target=target,
                             config=config,
                         )
                     except SQLAlchemyError as exc:
                         skipped.append(
                             SkippedItem(
-                                path=_db_resource_path(source["name"], schema_name, table_name),
+                                path=_db_resource_path(target["name"], schema_name, table_name),
                                 reason=f"metadata read failed: {exc}",
                             )
                         )
@@ -140,7 +144,7 @@ def scan_database(
     return ScanReport(
         generated_at=_generated_at(),
         tool_version=__version__,
-        targets=[f"database:{source['name']}"],
+        targets=[f"database:{target['name']}"],
         config_path=str(config_path) if config_path is not None else None,
         summary=summary,
         scan_kind="database",
@@ -192,20 +196,20 @@ def _first_sql_token(statement: str) -> str:
     return cleaned.split(None, 1)[0].strip().lower() if cleaned else ""
 
 
-def _validate_sqlite_safety(url: Any, source: dict[str, Any]) -> None:
+def _validate_sqlite_safety(url: Any, target: dict[str, Any]) -> None:
     if url.get_backend_name() != "sqlite":
         return
 
     database = url.database or ""
-    if database in {"", ":memory:"} and source["read_only_required"]:
+    if database in {"", ":memory:"} and target["safety"]["read_only_required"]:
         raise ConfigError(
-            f"SQLite source '{source['name']}' must point to an existing on-disk database when read_only_required is true."
+            f"SQLite target '{target['name']}' must point to an existing on-disk database when read_only_required is true."
         )
 
     sqlite_path = Path(database)
     if not sqlite_path.is_absolute():
         sqlite_path = (Path.cwd() / sqlite_path).resolve()
-    if source["read_only_required"] and not sqlite_path.exists():
+    if target["safety"]["read_only_required"] and not sqlite_path.exists():
         raise ConfigError(
             f"SQLite database file does not exist: {sqlite_path}. Refusing to create a new file in read-only mode."
         )
@@ -214,7 +218,7 @@ def _validate_sqlite_safety(url: Any, source: dict[str, Any]) -> None:
 def _enforce_and_verify_read_only(
     connection: Connection,
     dialect_name: str,
-    source: dict[str, Any],
+    target: dict[str, Any],
 ) -> dict[str, Any]:
     enforced = False
     verified = False
@@ -234,12 +238,16 @@ def _enforce_and_verify_read_only(
         verified = str(_scalar_text(connection, "PRAGMA query_only")) in {"1", "true"}
     else:
         note = f"Dialect '{dialect_name}' does not have an implemented read-only session verifier in this build."
-        if source["read_only_required"]:
+        if target["safety"]["read_only_required"]:
             raise DatabaseSafetyError(note)
 
-    if source["read_only_required"] and source["fail_if_not_read_only"] and not verified:
+    if (
+        target["safety"]["read_only_required"]
+        and target["safety"]["fail_if_not_read_only"]
+        and not verified
+    ):
         raise DatabaseSafetyError(
-            f"Failed to verify read-only state for database source '{source['name']}'."
+            f"Failed to verify read-only state for database target '{target['name']}'."
         )
 
     return {
@@ -268,10 +276,10 @@ def _scalar_text(connection: Connection, sql: str) -> str:
 def _filtered_schemas(
     schema_names: list[str],
     dialect_name: str,
-    source: dict[str, Any],
+    target: dict[str, Any],
 ) -> list[str]:
-    include = source["include_schemas"]
-    exclude = set(source["exclude_schemas"])
+    include = target["scope"]["include_schemas"]
+    exclude = set(target["scope"]["exclude_schemas"])
     system = SYSTEM_SCHEMAS.get(dialect_name, set())
 
     filtered: list[str] = []
@@ -293,10 +301,10 @@ def _filtered_schemas(
 def _filtered_tables(
     inspector: Any,
     schema_name: str | None,
-    source: dict[str, Any],
+    target: dict[str, Any],
 ) -> list[str]:
-    include = source["include_tables"]
-    exclude = source["exclude_tables"]
+    include = target["scope"]["include_tables"]
+    exclude = target["scope"]["exclude_tables"]
 
     table_names = inspector.get_table_names(schema=schema_name)
     filtered: list[str] = []
@@ -317,7 +325,7 @@ def _scan_table(
     inspector: Any,
     schema_name: str | None,
     table_name: str,
-    source: dict[str, Any],
+    target: dict[str, Any],
     config: dict[str, Any],
 ):
     columns = inspector.get_columns(table_name, schema=schema_name)
@@ -353,7 +361,7 @@ def _scan_table(
     for column in columns:
         column_name = str(column["name"])
         column_path = _qualified_column_name(schema_name, table_name, column_name)
-        if not _column_in_scope(column_path, column_name, source):
+        if not _column_in_scope(column_path, column_name, target):
             continue
 
         primary_key = column_name in (pk.get("constrained_columns") or [])
@@ -412,7 +420,7 @@ def _scan_table(
         warnings.append("no in-scope columns were available after column filters")
 
     return build_resource_report(
-        resource_path=_db_resource_path(source["name"], schema_name, table_name),
+        resource_path=_db_resource_path(target["name"], schema_name, table_name),
         resource_type="database_table",
         chunks=chunks,
         warnings=warnings,
@@ -420,14 +428,14 @@ def _scan_table(
         display_name=table_name,
         scan_context={
             "scan_kind": "database",
-            "source_name": source["name"],
+            "source_name": target["name"],
         },
     )
 
 
-def _column_in_scope(column_path: str, column_name: str, source: dict[str, Any]) -> bool:
-    include = source["include_columns"]
-    exclude = source["exclude_columns"]
+def _column_in_scope(column_path: str, column_name: str, target: dict[str, Any]) -> bool:
+    include = target["scope"]["include_columns"]
+    exclude = target["scope"]["exclude_columns"]
     lowered_path = column_path.lower()
     lowered_name = column_name.lower()
 

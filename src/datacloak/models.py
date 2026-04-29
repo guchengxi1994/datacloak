@@ -42,7 +42,7 @@ class Evidence:
 
 @dataclass(slots=True)
 class Finding:
-    rule_id: str
+    finding_type: str
     category: str
     severity: str
     confidence: float

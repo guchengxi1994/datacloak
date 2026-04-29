@@ -21,12 +21,12 @@ class ConfigError(ValueError):
     pass
 
 
-REGEX_RULE_SCOPES = {
-    "content",
-    "db_schema",
-    "file_content",
-    "filename",
+MATCH_SCOPES = {
     "path",
+    "filename",
+    "content",
+    "file_content",
+    "db_schema",
 }
 
 POLICY_ACTIONS = {
@@ -102,32 +102,15 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> None:
 
 
 def _normalize_config(config: dict[str, Any]) -> None:
-    scan = config.setdefault("scan", {})
+    targets = config.setdefault("targets", {})
     rules = config.setdefault("rules", {})
     report = config.setdefault("report", {})
-    database = config.setdefault("database", {})
-    allowlists = config.setdefault("allowlists", [])
-    overrides = config.setdefault("overrides", {})
+    policies = config.setdefault("policies", {})
 
-    scan["include_paths"] = _as_string_list(scan.get("include_paths", ["."])) or ["."]
-    scan["exclude_paths"] = _as_string_list(scan.get("exclude_paths", []))
-    scan["include_extensions"] = _normalize_suffixes(
-        _as_string_list(scan.get("include_extensions", []))
-    )
-    scan["include_file_patterns"] = [item.lower() for item in _as_string_list(scan.get("include_file_patterns", []))]
-    scan["max_file_size_mb"] = int(scan.get("max_file_size_mb", 20))
-    scan["follow_symlinks"] = bool(scan.get("follow_symlinks", False))
+    targets["paths"] = _normalize_path_targets(targets.get("paths", []))
+    targets["databases"] = _normalize_database_targets(targets.get("databases", []))
 
-    rules["path_keywords"] = [item.lower() for item in _as_string_list(rules.get("path_keywords", []))]
-    rules["filename_keywords"] = [item.lower() for item in _as_string_list(rules.get("filename_keywords", []))]
-    rules["sensitive_keys"] = [item.lower() for item in _as_string_list(rules.get("sensitive_keys", []))]
-    rules["content_keywords"] = [item.lower() for item in _as_string_list(rules.get("content_keywords", []))]
-    rules["regexes"] = _normalize_regex_rules(rules.get("regexes", []))
-
-    entropy = rules.setdefault("entropy", {})
-    entropy["enabled"] = bool(entropy.get("enabled", True))
-    entropy["min_length"] = int(entropy.get("min_length", 20))
-    entropy["threshold"] = float(entropy.get("threshold", 4.0))
+    rules["types"] = _normalize_rule_types(rules.get("types", {}))
 
     report["output_dir"] = str(report.get("output_dir", ".datacloak-output"))
     report["formats"] = _normalize_report_formats(report.get("formats", ["json", "markdown"]))
@@ -135,9 +118,7 @@ def _normalize_config(config: dict[str, Any]) -> None:
     report["max_snippet_chars"] = int(report.get("max_snippet_chars", 160))
     report["write_effective_config"] = bool(report.get("write_effective_config", True))
 
-    database["sources"] = _normalize_database_sources(database.get("sources", []))
-    config["allowlists"] = _normalize_allowlists(allowlists)
-    config["overrides"] = _normalize_overrides(overrides)
+    config["policies"] = _normalize_policies(policies)
 
 
 def _as_string_list(value: Any) -> list[str]:
@@ -146,67 +127,6 @@ def _as_string_list(value: Any) -> list[str]:
     if not isinstance(value, list):
         raise ConfigError("Config list fields must be arrays/lists.")
     return [str(item) for item in value if str(item).strip()]
-
-
-def _normalize_suffixes(items: list[str]) -> list[str]:
-    normalized: list[str] = []
-    for item in items:
-        value = item.strip().lower()
-        if not value:
-            continue
-        if not value.startswith("."):
-            value = f".{value}"
-        normalized.append(value)
-    return normalized
-
-
-def _normalize_regex_rules(items: Any) -> list[dict[str, Any]]:
-    if items is None:
-        return []
-    if not isinstance(items, list):
-        raise ConfigError("rules.regexes must be a list.")
-
-    normalized: list[dict[str, Any]] = []
-    for item in items:
-        if not isinstance(item, dict):
-            raise ConfigError("Each regex rule must be a mapping/object.")
-        name = str(item.get("name", "")).strip()
-        pattern = str(item.get("pattern", "")).strip()
-        if not name or not pattern:
-            raise ConfigError("Each regex rule requires non-empty name and pattern.")
-        ignore_case = bool(item.get("ignore_case", True))
-        flags = re.IGNORECASE if ignore_case else 0
-        try:
-            re.compile(pattern, flags)
-        except re.error as exc:
-            raise ConfigError(
-                f"Regex rule '{name}' has an invalid pattern: {exc}"
-            ) from exc
-
-        scopes = _normalize_regex_scopes(item.get("scopes", ["content"]), name)
-        normalized.append(
-            {
-                "name": name,
-                "pattern": pattern,
-                "severity": _normalize_severity(item.get("severity", "medium")),
-                "category": str(item.get("category", "regex")),
-                "ignore_case": ignore_case,
-                "enabled": bool(item.get("enabled", True)),
-                "reason": str(item.get("reason", "")).strip(),
-                "suggestion": str(item.get("suggestion", "")).strip(),
-                "scopes": scopes,
-                "resource_types": [
-                    entry.lower()
-                    for entry in _as_string_list(item.get("resource_types", []))
-                ],
-                "db_sources": [
-                    entry.lower()
-                    for entry in _as_string_list(item.get("db_sources", []))
-                ],
-                "confidence": _normalize_confidence(item.get("confidence", 0.97), name),
-            }
-        )
-    return normalized
 
 
 def _normalize_report_formats(value: Any) -> list[str]:
@@ -227,197 +147,214 @@ def _normalize_severity(value: Any) -> str:
     return severity
 
 
-def _normalize_regex_scopes(value: Any, rule_name: str) -> list[str]:
-    scopes = [entry.lower() for entry in _as_string_list(value)]
-    if not scopes:
-        raise ConfigError(f"Regex rule '{rule_name}' must define at least one scope.")
+def _normalize_lower_list(value: Any) -> list[str]:
+    return [item.lower() for item in _as_string_list(value)]
 
-    invalid = [scope for scope in scopes if scope not in REGEX_RULE_SCOPES]
-    if invalid:
-        raise ConfigError(
-            f"Regex rule '{rule_name}' has unsupported scopes: {', '.join(invalid)}"
+
+def _normalize_path_targets(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("targets.paths must be a list.")
+
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise ConfigError("Each path target must be a mapping/object.")
+
+        name = str(item.get("name", "")).strip() or f"path_target_{index}"
+        normalized.append(
+            {
+                "name": name,
+                "enabled": bool(item.get("enabled", True)),
+                "include_paths": _as_string_list(item.get("include_paths", ["."])) or ["."],
+                "exclude_paths": _as_string_list(item.get("exclude_paths", [])),
+                "include_extensions": _normalize_suffixes(
+                    _as_string_list(item.get("include_extensions", []))
+                ),
+                "include_file_patterns": [
+                    entry.lower()
+                    for entry in _as_string_list(item.get("include_file_patterns", []))
+                ],
+                "max_file_size_mb": int(item.get("max_file_size_mb", 20)),
+                "follow_symlinks": bool(item.get("follow_symlinks", False)),
+            }
         )
-    return scopes
+    return normalized
 
 
-def _normalize_confidence(value: Any, rule_name: str) -> float:
+def _normalize_suffixes(items: list[str]) -> list[str]:
+    normalized: list[str] = []
+    for item in items:
+        value = item.strip().lower()
+        if not value:
+            continue
+        if not value.startswith("."):
+            value = f".{value}"
+        normalized.append(value)
+    return normalized
+
+
+def _normalize_database_targets(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError("targets.databases must be a list.")
+
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise ConfigError("Each database target must be a mapping/object.")
+
+        name = str(item.get("name", "")).strip() or f"database_target_{index}"
+        scan_mode = str(item.get("scan_mode", "schema_only")).strip().lower()
+        if scan_mode not in {"schema_only", "sample_data"}:
+            raise ConfigError(
+                f"Unsupported database scan_mode '{scan_mode}' for target '{name}'."
+            )
+
+        scope = item.get("scope", {}) or {}
+        if not isinstance(scope, dict):
+            raise ConfigError(f"targets.databases.{name}.scope must be a mapping/object.")
+
+        safety = item.get("safety", {}) or {}
+        if not isinstance(safety, dict):
+            raise ConfigError(f"targets.databases.{name}.safety must be a mapping/object.")
+
+        normalized.append(
+            {
+                "name": name,
+                "enabled": bool(item.get("enabled", True)),
+                "dialect": str(item.get("dialect", "")).strip().lower(),
+                "dsn": str(item.get("dsn", "")).strip(),
+                "dsn_env": str(item.get("dsn_env", "")).strip(),
+                "scan_mode": scan_mode,
+                "sample_rows": int(item.get("sample_rows", 0)),
+                "allow_sample_data": bool(item.get("allow_sample_data", False)),
+                "scope": {
+                    "include_schemas": _normalize_lower_list(scope.get("include_schemas", [])),
+                    "exclude_schemas": _normalize_lower_list(scope.get("exclude_schemas", [])),
+                    "include_tables": _normalize_lower_list(scope.get("include_tables", [])),
+                    "exclude_tables": _normalize_lower_list(scope.get("exclude_tables", [])),
+                    "include_columns": _normalize_lower_list(scope.get("include_columns", [])),
+                    "exclude_columns": _normalize_lower_list(scope.get("exclude_columns", [])),
+                },
+                "safety": {
+                    "read_only_required": bool(safety.get("read_only_required", True)),
+                    "fail_if_not_read_only": bool(safety.get("fail_if_not_read_only", True)),
+                    "connect_timeout_seconds": int(safety.get("connect_timeout_seconds", 5)),
+                },
+            }
+        )
+    return normalized
+
+
+def _normalize_rule_types(value: Any) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError("rules.types must be a mapping/object.")
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for finding_type, item in value.items():
+        if not isinstance(item, dict):
+            raise ConfigError(f"rules.types.{finding_type} must be a mapping/object.")
+
+        custom_rules = item.get("custom_rules", {}) or {}
+        if not isinstance(custom_rules, dict):
+            raise ConfigError(
+                f"rules.types.{finding_type}.custom_rules must be a mapping/object."
+            )
+
+        result = item.get("result", {}) or {}
+        if not isinstance(result, dict):
+            raise ConfigError(f"rules.types.{finding_type}.result must be a mapping/object.")
+
+        normalized[str(finding_type).strip().lower()] = {
+            "name": str(finding_type).strip().lower(),
+            "enabled": bool(item.get("enabled", True)),
+            "custom_rules": {
+                "key_patterns": _normalize_lower_list(custom_rules.get("key_patterns", [])),
+                "value_patterns": _normalize_regex_pattern_list(
+                    custom_rules.get("value_patterns", []),
+                    owner_label=f"type '{finding_type}'",
+                    field_name="value_patterns",
+                ),
+                "path_patterns": _normalize_lower_list(custom_rules.get("path_patterns", [])),
+                "filename_patterns": _normalize_lower_list(
+                    custom_rules.get("filename_patterns", [])
+                ),
+                "content_patterns": _normalize_lower_list(
+                    custom_rules.get("content_patterns", [])
+                ),
+                "ignore_values": _normalize_lower_list(custom_rules.get("ignore_values", [])),
+                "validators": _normalize_lower_list(custom_rules.get("validators", [])),
+                "validator_options": _normalize_validator_options(
+                    custom_rules.get("validator_options", {}),
+                    owner_label=f"type '{finding_type}'",
+                ),
+                "scopes": _normalize_optional_scopes(
+                    custom_rules.get("scopes", ["content"]),
+                    owner_label=f"type '{finding_type}'",
+                )
+                or ["content"],
+                "resource_types": _normalize_lower_list(
+                    custom_rules.get("resource_types", [])
+                ),
+                "target_names": _normalize_lower_list(custom_rules.get("target_names", [])),
+                "min_entropy": _normalize_optional_float(
+                    custom_rules.get("min_entropy"),
+                    field_label=f"type '{finding_type}'.custom_rules.min_entropy",
+                ),
+                "min_length": _normalize_optional_int(
+                    custom_rules.get("min_length"),
+                    field_label=f"type '{finding_type}'.custom_rules.min_length",
+                ),
+            },
+            "result": {
+                "category": str(result.get("category", finding_type)).strip().lower(),
+                "severity": _normalize_severity(result.get("severity", "medium")),
+                "confidence": _normalize_confidence(
+                    result.get("confidence", 0.9),
+                    owner_label=f"type '{finding_type}'",
+                ),
+                "reason": str(result.get("reason", "")).strip(),
+                "suggestion": str(result.get("suggestion", "")).strip(),
+                "mask_match": bool(result.get("mask_match", True)),
+            },
+        }
+    return normalized
+
+
+def _normalize_confidence(value: Any, owner_label: str) -> float:
     try:
         confidence = float(value)
     except (TypeError, ValueError) as exc:
         raise ConfigError(
-            f"Regex rule '{rule_name}' has an invalid confidence value: {value}"
+            f"{owner_label} has an invalid confidence value: {value}"
         ) from exc
 
     if not 0.0 <= confidence <= 1.0:
-        raise ConfigError(
-            f"Regex rule '{rule_name}' must have confidence between 0.0 and 1.0."
-        )
+        raise ConfigError(f"{owner_label} confidence must be between 0.0 and 1.0.")
     return confidence
 
 
-def _normalize_allowlists(value: Any) -> list[dict[str, Any]]:
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ConfigError("allowlists must be a list.")
-
-    normalized: list[dict[str, Any]] = []
-    for index, item in enumerate(value, start=1):
-        if not isinstance(item, dict):
-            raise ConfigError("Each allowlist entry must be a mapping/object.")
-
-        name = str(item.get("name", "")).strip() or f"allowlist_{index}"
-        normalized.append(
-            {
-                "name": name,
-                "enabled": bool(item.get("enabled", True)),
-                "rule_ids": _normalize_rule_ids(item.get("rule_ids", [])),
-                "categories": _normalize_lower_list(item.get("categories", [])),
-                "match_patterns": _normalize_regex_pattern_list(
-                    item.get("match_patterns", []),
-                    owner_label=f"allowlist '{name}'",
-                    field_name="match_patterns",
-                ),
-                "resource_types": _normalize_lower_list(item.get("resource_types", [])),
-                "db_sources": _normalize_lower_list(item.get("db_sources", [])),
-                "path_sources": _normalize_lower_list(item.get("path_sources", [])),
-                "path_patterns": _normalize_lower_list(item.get("path_patterns", [])),
-                "key_paths": _normalize_lower_list(item.get("key_paths", [])),
-                "scopes": _normalize_optional_scopes(
-                    item.get("scopes", []),
-                    owner_label=f"allowlist '{name}'",
-                ),
-            }
-        )
-
-    return normalized
+def _normalize_optional_int(value: Any, field_label: str) -> int | None:
+    if value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_label} must be an integer.") from exc
 
 
-def _normalize_overrides(value: Any) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    if value is None:
-        return {
-            "path_sources": {},
-            "database_sources": {},
-        }
-    if not isinstance(value, dict):
-        raise ConfigError("overrides must be a mapping/object.")
-
-    return {
-        "path_sources": _normalize_override_sources(
-            value.get("path_sources", {}),
-            source_kind="path",
-        ),
-        "database_sources": _normalize_override_sources(
-            value.get("database_sources", {}),
-            source_kind="database",
-        ),
-    }
-
-
-def _normalize_override_sources(
-    value: Any,
-    source_kind: str,
-) -> dict[str, list[dict[str, Any]]]:
-    if value is None:
-        return {}
-    if not isinstance(value, dict):
-        raise ConfigError(f"overrides.{source_kind}_sources must be a mapping/object.")
-
-    normalized: dict[str, list[dict[str, Any]]] = {}
-    for source_name, source_config in value.items():
-        if not isinstance(source_config, dict):
-            raise ConfigError(
-                f"overrides.{source_kind}_sources.{source_name} must be a mapping/object."
-            )
-        normalized[str(source_name).strip().lower()] = _normalize_rule_overrides(
-            source_config.get("rule_overrides", []),
-            owner_label=f"{source_kind} source '{source_name}'",
-        )
-    return normalized
-
-
-def _normalize_rule_overrides(
-    value: Any,
-    owner_label: str,
-) -> list[dict[str, Any]]:
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ConfigError(f"{owner_label} rule_overrides must be a list.")
-
-    normalized: list[dict[str, Any]] = []
-    for index, item in enumerate(value, start=1):
-        if not isinstance(item, dict):
-            raise ConfigError(f"Each rule override in {owner_label} must be a mapping/object.")
-
-        name = str(item.get("name", "")).strip() or f"{owner_label} override {index}"
-        action = str(item.get("action", "")).strip().lower()
-        if action not in POLICY_ACTIONS:
-            raise ConfigError(
-                f"Rule override '{name}' in {owner_label} must declare a valid action: {', '.join(sorted(POLICY_ACTIONS))}"
-            )
-
-        severity = item.get("severity")
-        reason = str(item.get("reason", "")).strip()
-        suggestion = str(item.get("suggestion", "")).strip()
-        if action == "replace_severity":
-            if severity is None:
-                raise ConfigError(
-                    f"Rule override '{name}' in {owner_label} requires severity for action 'replace_severity'."
-                )
-            normalized_severity = _normalize_severity(severity)
-        else:
-            normalized_severity = (
-                _normalize_severity(severity) if severity is not None else None
-            )
-
-        if action == "replace_reason" and not reason:
-            raise ConfigError(
-                f"Rule override '{name}' in {owner_label} requires reason for action 'replace_reason'."
-            )
-        if action == "replace_suggestion" and not suggestion:
-            raise ConfigError(
-                f"Rule override '{name}' in {owner_label} requires suggestion for action 'replace_suggestion'."
-            )
-
-        normalized.append(
-            {
-                "name": name,
-                "enabled": bool(item.get("enabled", True)),
-                "action": action,
-                "rule_ids": _normalize_rule_ids(item.get("rule_ids", item.get("rule_id", []))),
-                "categories": _normalize_lower_list(item.get("categories", [])),
-                "match_patterns": _normalize_regex_pattern_list(
-                    item.get("match_patterns", []),
-                    owner_label=f"rule override '{name}'",
-                    field_name="match_patterns",
-                ),
-                "resource_types": _normalize_lower_list(item.get("resource_types", [])),
-                "path_patterns": _normalize_lower_list(item.get("path_patterns", [])),
-                "key_paths": _normalize_lower_list(item.get("key_paths", [])),
-                "scopes": _normalize_optional_scopes(
-                    item.get("scopes", []),
-                    owner_label=f"rule override '{name}'",
-                ),
-                "severity": normalized_severity,
-                "reason": reason,
-                "suggestion": suggestion,
-            }
-        )
-
-    return normalized
-
-
-def _normalize_rule_ids(value: Any) -> list[str]:
-    if isinstance(value, str):
-        items = [value]
-    else:
-        items = _as_string_list(value)
-    return [item.lower() for item in items]
-
-
-def _normalize_lower_list(value: Any) -> list[str]:
-    return [item.lower() for item in _as_string_list(value)]
+def _normalize_optional_float(value: Any, field_label: str) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{field_label} must be a number.") from exc
 
 
 def _normalize_regex_pattern_list(
@@ -441,7 +378,7 @@ def _normalize_optional_scopes(
     owner_label: str,
 ) -> list[str]:
     scopes = [entry.lower() for entry in _as_string_list(value)]
-    invalid = [scope for scope in scopes if scope not in REGEX_RULE_SCOPES]
+    invalid = [scope for scope in scopes if scope not in MATCH_SCOPES]
     if invalid:
         raise ConfigError(
             f"{owner_label} has unsupported scopes: {', '.join(invalid)}"
@@ -449,73 +386,126 @@ def _normalize_optional_scopes(
     return scopes
 
 
-def resolve_database_source(
+def _normalize_validator_options(
+    value: Any,
+    owner_label: str,
+) -> dict[str, dict[str, Any]]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{owner_label}.validator_options must be a mapping/object.")
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for validator_name, options in value.items():
+        if options is None:
+            normalized[str(validator_name).strip().lower()] = {}
+            continue
+        if not isinstance(options, dict):
+            raise ConfigError(
+                f"{owner_label}.validator_options.{validator_name} must be a mapping/object."
+            )
+        normalized[str(validator_name).strip().lower()] = deepcopy(options)
+    return normalized
+
+
+def _normalize_policies(value: Any) -> dict[str, list[dict[str, Any]]]:
+    if value is None:
+        return {
+            "allow": [],
+            "overrides": [],
+        }
+    if not isinstance(value, dict):
+        raise ConfigError("policies must be a mapping/object.")
+
+    return {
+        "allow": _normalize_policy_list(value.get("allow", []), policy_kind="allow"),
+        "overrides": _normalize_override_list(value.get("overrides", [])),
+    }
+
+
+def _normalize_policy_list(value: Any, policy_kind: str) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(f"policies.{policy_kind} must be a list.")
+
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(value, start=1):
+        if not isinstance(item, dict):
+            raise ConfigError(f"Each entry in policies.{policy_kind} must be a mapping/object.")
+
+        name = str(item.get("name", "")).strip() or f"{policy_kind}_{index}"
+        normalized.append(
+            {
+                "name": name,
+                "enabled": bool(item.get("enabled", True)),
+                "types": _normalize_lower_list(item.get("types", [])),
+                "categories": _normalize_lower_list(item.get("categories", [])),
+                "target_names": _normalize_lower_list(item.get("target_names", [])),
+                "resource_types": _normalize_lower_list(item.get("resource_types", [])),
+                "path_patterns": _normalize_lower_list(item.get("path_patterns", [])),
+                "key_paths": _normalize_lower_list(item.get("key_paths", [])),
+                "scopes": _normalize_optional_scopes(
+                    item.get("scopes", []),
+                    owner_label=f"policy '{name}'",
+                ),
+                "match_patterns": _normalize_regex_pattern_list(
+                    item.get("match_patterns", []),
+                    owner_label=f"policy '{name}'",
+                    field_name="match_patterns",
+                ),
+            }
+        )
+    return normalized
+
+
+def _normalize_override_list(value: Any) -> list[dict[str, Any]]:
+    normalized = _normalize_policy_list(value, policy_kind="overrides")
+    for item in normalized:
+        item["action"] = "ignore"
+        item["severity"] = None
+        item["reason"] = ""
+        item["suggestion"] = ""
+
+    raw_items = value or []
+    for normalized_item, raw_item in zip(normalized, raw_items):
+        action = str(raw_item.get("action", "")).strip().lower()
+        if action not in POLICY_ACTIONS:
+            raise ConfigError(
+                f"Override policy '{normalized_item['name']}' must declare a valid action: {', '.join(sorted(POLICY_ACTIONS))}"
+            )
+        normalized_item["action"] = action
+        normalized_item["severity"] = (
+            _normalize_severity(raw_item["severity"])
+            if raw_item.get("severity") is not None
+            else None
+        )
+        normalized_item["reason"] = str(raw_item.get("reason", "")).strip()
+        normalized_item["suggestion"] = str(raw_item.get("suggestion", "")).strip()
+    return normalized
+
+
+def resolve_database_target(
     config: dict[str, Any],
-    source_name: str,
+    target_name: str,
     dsn_override: str | None = None,
 ) -> dict[str, Any]:
-    for source in config["database"]["sources"]:
-        if source["name"] == source_name:
-            resolved = deepcopy(source)
+    for target in config["targets"]["databases"]:
+        if target["name"] == target_name:
+            resolved = deepcopy(target)
             if dsn_override:
                 resolved["dsn"] = dsn_override
             elif resolved.get("dsn_env"):
                 env_value = os.getenv(resolved["dsn_env"])
                 if not env_value:
                     raise ConfigError(
-                        f"Environment variable '{resolved['dsn_env']}' is not set for database source '{source_name}'."
+                        f"Environment variable '{resolved['dsn_env']}' is not set for database target '{target_name}'."
                     )
                 resolved["dsn"] = env_value
 
             if not resolved.get("dsn"):
                 raise ConfigError(
-                    f"Database source '{source_name}' does not have a resolved DSN."
+                    f"Database target '{target_name}' does not have a resolved DSN."
                 )
             return resolved
-    raise ConfigError(f"Database source '{source_name}' is not defined in the config.")
-
-
-def _normalize_database_sources(value: Any) -> list[dict[str, Any]]:
-    if value is None:
-        return []
-    if not isinstance(value, list):
-        raise ConfigError("database.sources must be a list.")
-
-    normalized: list[dict[str, Any]] = []
-    for item in value:
-        if not isinstance(item, dict):
-            raise ConfigError("Each database source must be a mapping/object.")
-
-        name = str(item.get("name", "")).strip()
-        if not name:
-            raise ConfigError("Each database source requires a non-empty name.")
-
-        scan_mode = str(item.get("scan_mode", "schema_only")).strip().lower()
-        if scan_mode not in {"schema_only", "sample_data"}:
-            raise ConfigError(
-                f"Unsupported database scan_mode '{scan_mode}' for source '{name}'."
-            )
-
-        normalized.append(
-            {
-                "name": name,
-                "enabled": bool(item.get("enabled", True)),
-                "dialect": str(item.get("dialect", "")).strip().lower(),
-                "dsn": str(item.get("dsn", "")).strip(),
-                "dsn_env": str(item.get("dsn_env", "")).strip(),
-                "scan_mode": scan_mode,
-                "include_schemas": [entry.lower() for entry in _as_string_list(item.get("include_schemas", []))],
-                "exclude_schemas": [entry.lower() for entry in _as_string_list(item.get("exclude_schemas", []))],
-                "include_tables": [entry.lower() for entry in _as_string_list(item.get("include_tables", []))],
-                "exclude_tables": [entry.lower() for entry in _as_string_list(item.get("exclude_tables", []))],
-                "include_columns": [entry.lower() for entry in _as_string_list(item.get("include_columns", []))],
-                "exclude_columns": [entry.lower() for entry in _as_string_list(item.get("exclude_columns", []))],
-                "sample_rows": int(item.get("sample_rows", 0)),
-                "allow_sample_data": bool(item.get("allow_sample_data", False)),
-                "read_only_required": bool(item.get("read_only_required", True)),
-                "fail_if_not_read_only": bool(item.get("fail_if_not_read_only", True)),
-                "connect_timeout_seconds": int(item.get("connect_timeout_seconds", 5)),
-            }
-        )
-
-    return normalized
+    raise ConfigError(f"Database target '{target_name}' is not defined in the config.")

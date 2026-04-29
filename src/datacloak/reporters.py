@@ -159,7 +159,7 @@ def _render_markdown(report: ScanReport) -> str:
             for finding in file_report.findings:
                 lines.extend(
                     [
-                        f"- [{finding.severity}] `{finding.rule_id}`",
+                        f"- [{finding.severity}] `{finding.finding_type}`",
                         f"  - Category: {finding.category}",
                         f"  - Reason: {finding.reason}",
                         f"  - Suggestion: {finding.suggestion}",
